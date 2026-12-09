@@ -964,9 +964,6 @@ DURABLE_TEMPORAL = Contract(
         'BrowserUse': Exempt(
             "without `llm`, `BrowserUse.durable_unsupported_reason` refuses Temporal: an activity has no run's model"
         ),
-        'CompactOnRequest': Exempt(
-            f'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time: {_ISSUES}14403'
-        ),
         'Timers': Exempt(
             'in-process timers cannot survive replay or worker restart; `Timers.durable_unsupported_reason` refuses every durable engine'
         ),

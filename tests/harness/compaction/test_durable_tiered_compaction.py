@@ -33,6 +33,7 @@ from pydantic_ai_harness.compaction import (
     SummarizingCompaction,
     TieredCompaction,
 )
+from pydantic_ai_harness.compaction._nested import StrategyFailure
 
 pytestmark = [pytest.mark.xdist_group(name='harness-dbos')]
 
@@ -308,7 +309,8 @@ async def test_exhausted_fallback_reraises_the_original_error_class(dbos: DBOS) 
         with pytest.raises(ModelHTTPError) as raised:
             await _exhausted()
     assert type(raised.value) is ModelHTTPError
-    assert (raised.value.status_code, raised.value.model_name, raised.value.body) == (503, 'down', 'unavailable')
+    # The provider's body stays out of workflow history.
+    assert (raised.value.status_code, raised.value.model_name, raised.value.body) == (503, 'down', None)
     assert _summary_calls == ['down']
 
 
@@ -357,3 +359,10 @@ async def test_an_error_that_cant_be_rebuilt_falls_back_to_a_base_class(dbos: DB
     assert summaries == ['next summary']
     assert _summary_calls == ['odd', 'next']
     assert operations == ['needs_args_fallback__capability__chain.compact_strategy'] * 2
+
+
+def test_a_failure_never_imports_a_recorded_class() -> None:
+    """A class name outside the handled and framework errors restores as a plain `Exception`, without an import."""
+    failure = StrategyFailure(error_types=['os:system'], attributes={}, exceptions=[])
+
+    assert type(failure.restore((_SummaryError,))) is Exception

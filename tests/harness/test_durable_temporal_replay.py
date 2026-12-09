@@ -106,7 +106,8 @@ async def _breaks(name: str, temporal: _Temporal, count_requests: Callable[[], C
             task_queue=TASK_QUEUE,
             execution_timeout=timedelta(seconds=READINESS_WAIT_TIMEOUT),
         )
-    except WorkflowFailureError as error:
+    # No case fails its workflow today: only a regression or a new exemption gets here.
+    except WorkflowFailureError as error:  # pragma: no cover
         return [f'the workflow fails: {error.cause!r}']
     assert output == 'done'
     history = await temporal.client.get_workflow_handle(workflow_id).fetch_history()

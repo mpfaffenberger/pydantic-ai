@@ -9,7 +9,6 @@ agent. Every other strategy, receipts and all, still runs in workflow code.
 
 from __future__ import annotations
 
-import importlib
 import json
 from collections.abc import Sequence
 from contextvars import ContextVar
@@ -19,7 +18,7 @@ from typing import Any, ClassVar
 from typing_extensions import TypeIs
 
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import AgentRunError, UserError
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._durable import in_durable_context
@@ -31,6 +30,10 @@ _route: ContextVar[tuple[ComposingCompaction[Any], tuple[int, ...]] | None] = Co
     'pydantic_ai_harness.compaction.nested_route', default=None
 )
 """The outermost composite and the path to the composite running now, while a nested composite runs."""
+
+
+_RECORDED_ATTRIBUTES = ('status_code', 'model_name')
+"""The only exception attributes a failure keeps: provider bodies and messages stay out of workflow history."""
 
 
 @dataclass
@@ -45,51 +48,61 @@ class StrategyFailure:
     error_types: list[str]
     """The `module:qualname` of the exception's class and its bases, most specific first."""
 
-    args: list[Any]
-    """The exception's JSON-serializable `args`."""
-
     attributes: dict[str, Any]
-    """The exception's JSON-serializable instance attributes, like `ModelHTTPError.status_code`."""
+    """The exception's instance attributes, `None` except `_RECORDED_ATTRIBUTES` like `ModelHTTPError.status_code`."""
 
     exceptions: list[StrategyFailure]
     """The exceptions of an exception group, like `FallbackExceptionGroup`."""
 
-    message: str
-    """An exception group's message."""
-
     @classmethod
     def record(cls, error: BaseException) -> StrategyFailure:
         return cls(
-            error_types=[f'{base.__module__}:{base.__qualname__}' for base in type(error).__mro__[:-2]],
-            args=[arg for arg in error.args if _is_json(arg)],
-            attributes={key: value for key, value in vars(error).items() if _is_json(value)},
+            error_types=[_name(base) for base in type(error).__mro__[:-2]],
+            attributes={
+                key: value if key in _RECORDED_ATTRIBUTES and _is_json(value) else None
+                for key, value in vars(error).items()
+            },
             exceptions=[cls.record(inner) for inner in _group_exceptions(error)],
-            message=error.message if isinstance(error, BaseExceptionGroup) else '',
         )
 
     def restore(self, handled: tuple[type[Exception], ...] = ()) -> Exception:
         """An instance of the recorded class, or of its nearest base that can be rebuilt.
 
-        A class in *handled*, the composite's `skip_on` or `fallback_on`, is found by name even when it
-        can't be imported, like one defined in a function, so the composite still matches the exception.
-        Walking the recorded bases finds it for a subclass that can't be rebuilt either.
+        Classes resolve only against *handled*, the composite's `skip_on` or `fallback_on`, the framework's
+        `AgentRunError`s and their subclasses, never by import, so one defined in a function still matches.
         """
-        by_name = {f'{cls.__module__}:{cls.__qualname__}': cls for cls in handled}
+        known = {_name(cls): cls for cls in _subclasses((*handled, AgentRunError))}
+        message = f'`{self.error_types[0]}` raised in a durable compaction operation'
         for name in self.error_types:
-            cls = by_name.get(name) or _exception_class(name)
+            cls = known.get(name)
             if cls is None:
                 continue
             if issubclass(cls, BaseExceptionGroup):
-                return cls(self.message, [failure.restore() for failure in self.exceptions])
+                return cls(message, [failure.restore(handled) for failure in self.exceptions])
             try:
                 error = cls.__new__(cls)
             except TypeError:
                 # A class whose `__new__` needs arguments of its own can't be rebuilt from the record: try a base.
                 continue
-            Exception.__init__(error, *self.args)
-            vars(error).update(self.attributes)
+            Exception.__init__(error, message)
+            vars(error).update(self.attributes, message=message)
             return error
-        return Exception(*self.args)  # pragma: no cover
+        return Exception(message)
+
+
+def _name(cls: type) -> str:
+    return f'{cls.__module__}:{cls.__qualname__}'
+
+
+def _subclasses(roots: Sequence[type[Exception]]) -> set[type[Exception]]:
+    found: set[type[Exception]] = set()
+    pending = list(roots)
+    while pending:
+        cls = pending.pop()
+        if cls not in found:
+            found.add(cls)
+            pending.extend(cls.__subclasses__())
+    return found
 
 
 def _group_exceptions(error: BaseException) -> list[BaseException]:
@@ -112,17 +125,6 @@ def _is_json(value: object) -> bool:
     except (TypeError, ValueError):
         return False
     return True
-
-
-def _exception_class(name: str) -> type[Exception] | None:
-    module_name, _, qualname = name.partition(':')
-    try:
-        value: object = importlib.import_module(module_name)
-        for attribute in qualname.split('.'):
-            value = getattr(value, attribute)
-    except (ImportError, AttributeError):
-        return None
-    return value if isinstance(value, type) and issubclass(value, Exception) else None
 
 
 def _is_composite(
